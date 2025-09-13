@@ -3,121 +3,160 @@ import dotenv from "dotenv";
 import { getCurrentWeather, getLocation } from "./tools.js";
 import fs from "fs";
 import { parse } from "path";
+import { json } from "stream/consumers";
 dotenv.config({ path: "secret.env" });
 export const openai = new OpenAI({
-  apiKey: process.env.GROQ_API_KEY,
-  baseURL: "https://api.groq.com/openai/v1",
+  apiKey: process.env.GEMINI_API_KEY,
+  baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
 });
 /**
  * Goal - build an agent that can answer any question involving my current location and weather.
  */
-const systemPrompt = `
-You cycle through Thought, Action, PAUSE, Observation. At the end of the loop you output a final Answer. Your final answer should be highly specific to the observations you have from running
-the actions.
-1. Thought: Describe your thoughts about the question you have been asked.
-2. Action: run one of the actions available to you - then return PAUSE.
-3. PAUSE
-4. Observation: will be the result of running those actions.
-
-Available actions:
-- getCurrentWeather: 
-    E.g. getCurrentWeather: Salt Lake City
-    Returns the current weather of the location specified.
-- getLocation:
-    E.g. getLocation: null
-    Returns user's location details. No arguments needed.
-
-Example session:
-Question: Please give me some ideas for activities to do this afternoon.
-Thought: I should look up the user's location so I can give location-specific activity ideas.
-Action: getLocation: null
-PAUSE
-
-You will be called again with something like this:
-Observation: "New York City, NY"
-
-Then you loop again:
-Thought: To get even more specific activity ideas, I should get the current weather at the user's location.
-Action: getCurrentWeather: New York City
-PAUSE
-
-You'll then be called again with something like this:
-Observation: { location: "New York City, NY", forecast: ["sunny"] }
-
-You then output:
-Answer: <Suggested activities based on sunny weather that are highly specific to New York City and surrounding areas.>
-
-Follow the thought and action patterns in the examples provided do not add anything else like 1. or 2. before the words thought and action
-`;
-/**
- * Challenge: Set up the function
- * 1. Create a function called `agent` that takes a `query` as a parameter
- * 2. Create a messages array that follows the pattern openai expects for
- *    its chat completions endpoint. The first message should be the system
- *    prompt we wrote above, and the second message should be the query
- *    from the user found in the `agent` function parameter.
- * 3. Move the code below inside the function (and uncomment it)
- * 4. Call the function with a string query of any kind and see what gets returned.
- */
-const availableFunctions = {
-  getLocation: getLocation,
-  getCurrentWeather: getCurrentWeather,
-};
-async function agent(query) {
-  const messages = [
-    {
-      role: "system",
-      content: systemPrompt,
+const filePath = "./history.json";
+const tools = [
+  {
+    type: "function",
+    function: {
+      name: "getLocation",
+      description: "Get the user's current location",
+      parameters: {
+        type: "object",
+        properties: {},
+        required: [],
+      },
     },
-    {
+  },
+  {
+    type: "function",
+    function: {
+      name: "getCurrentWeather",
+      description: "Get current weather for a location",
+      parameters: {
+        type: "object",
+        properties: {
+          cityName: {
+            type: "string",
+            description: "The city to get weather for",
+          },
+          countryName: {
+            type: "string",
+            description: "The country where the city is located",
+          },
+        },
+        required: ["cityName", "countryName"],
+      },
+    },
+  },
+];
+
+// console.log(await getCurrentWeather("Bengaluru", "India"));
+let history;
+let messages = [];
+if (fs.existsSync(filePath)) {
+  history = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+  messages = history;
+}
+
+async function agent(query) {
+  if (!fs.existsSync(filePath)) {
+    messages = [
+      {
+        role: "system",
+        content:
+          "You are a helpful AI assistant.Provide specific answers by using the tools you are provided rather than generic answers.Always Check for the tools to provide the specific answer .If User asks about previous questions or reference about previous questions in the new question check the provided context and answer thoughtfully",
+      },
+      {
+        role: "user",
+        content: query,
+      },
+    ];
+  } else {
+    messages.push({
       role: "user",
       content: query,
-    },
-  ];
+    });
+  }
+  console.log(messages);
   const MAX_ITERATION = 5;
   for (let i = 0; i < MAX_ITERATION; i++) {
     console.log(`Current Iteration ${i + 1}`);
-
-    const response = await openai.chat.completions.create({
-      model: "gemini-2.5-flash",
-      messages,
-    });
-    const resultMessage = response.choices[0].message.content;
-    console.log(resultMessage);
-    messages.push({ role: "assistant", content: resultMessage });
-    const actionRegex = /^Action: (\w+): (.*)$/;
-    const resultMessageArray = resultMessage.split("\n");
-    console.log(resultMessageArray);
-    const foundActionString = resultMessageArray.find((s) =>
-      actionRegex.test(s)
-    );
-    console.log(foundActionString);
-    // Action: getLocation: null
-    if (foundActionString) {
-      const match = foundActionString.match(actionRegex);
-      const functionName = match[1];
-
-      const parameter = match[2];
-      if (!availableFunctions.hasOwnProperty(functionName)) {
-        throw new Error(`Unknown action: ${functionName}:${parameter}`);
-      }
-      const observations = await availableFunctions[functionName](parameter);
-      console.log(observations);
-      messages.push({
-        role: "assistant",
-        content: `Observations: ${observations}`,
+    let response = null;
+    try {
+      response = await openai.chat.completions.create({
+        model: "gemini-2.5-flash",
+        messages,
+        tools,
       });
-    } else {
-      console.log("Agent Finished Answering");
-      return resultMessage;
+    } catch (error) {
+      console.log(error);
+    }
+
+    const result = response;
+    console.log(result);
+    const resultMessage = response.choices[0];
+    const { finish_reason: finishReason, message } = resultMessage;
+    console.log(message.tool_calls);
+    const { content, tool_calls: toolCalls } = message;
+    if (finishReason === "stop") {
+      messages.push({ role: "assistant", content: content });
+      return { responseMessage: message, messagesArray: messages };
+    } else if (finishReason === "tool_calls") {
+      messages.push(message);
+      for (let toolCall of toolCalls) {
+        const { arguments: args, name } = toolCall.function;
+
+        if (name === "getLocation") {
+          const location = await getLocation();
+          console.log(location);
+          messages.push({
+            role: "tool",
+            tool_call_id: toolCall.id,
+            name: name,
+            content: location,
+          });
+        }
+        if (name === "getCurrentWeather") {
+          const functionArgs = JSON.parse(toolCall.function.arguments);
+          const { countryName, cityName } = functionArgs;
+          console.log(countryName);
+          console.log(cityName);
+          const weather = JSON.stringify(
+            await getCurrentWeather(cityName, countryName)
+          );
+          console.log(weather);
+          console.log(toolCall.id);
+
+          messages.push({
+            role: "tool",
+            tool_call_id: toolCall.id,
+            name: name,
+            content: weather,
+          });
+        }
+      }
     }
   }
 }
-console.log(
-  await agent(
-    "What are some activity ideas that I can do this afternoon based on my location and weather?"
-  )
+
+const { responseMessage, messagesArray } = await agent(
+  "Looking at our conversation history, what was the last question that I asked ?"
 );
+console.log(responseMessage);
+console.log(messagesArray);
+fs.writeFileSync("./history.json", JSON.stringify(messagesArray));
+
+/**
+ * Challenge:
+ * Write the logic for the "tool_calls" finish reason.
+ * Console.log the function response.
+ * Notes:
+ * - Assume our functions won't ever have any arguments. We'll
+ *   update this later
+ * - Notice that "tool_calls" is an array, and account for that
+ *   when writing your code
+ * - Don't worry about pushing any messages to the messages array yet
+ */
+
 // const weather = await getWeatherData();
 // const location = await getLocation();
 // const response = await openai.chat.completions.create({
@@ -131,26 +170,3 @@ console.log(
 // });
 
 // console.log(JSON.stringify(result.choices[0].message.content));
-/**
- * PLAN:
- * 1. Split the string on the newline character \n
- * 2. Search through the array of strings for one that has "Action:"
- * 3. Parse the action (function and parameter) from the string
- * 4. Calling the function
- * 5. Add an "Obversation" message with the results of the function call
- */
-/**
- * CHALLENGE:
- * 1. Split the string on the newline character ("\n")
- * 2. Search through the array of strings for one that has "Action:"
- *      regex to use:
- *      const actionRegex = /^Action: (\w+): (.*)$/
- * 3. Parse the action (function and parameter) from the string
- */
-
-/**
- * CHALLENGE:
- * 4. Calling the function
- * 5. Add an "Obversation" message with the results of the function call
- */
-// console.log(functionName(parameter));
